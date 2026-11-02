@@ -1,0 +1,528 @@
+# GitLab CI pipeline for the Playwright E2E tests.
+# Full guide: src/docs/gitlab-ci.md
+#
+# Stages: security -> test-critical-high -> test-medium-low -> test-release -> test-visual -> report
+# There is no gating between test stages: every test job starts right away (`needs: []`) and is
+# allowed to fail, so one failing feature group never blocks the others.
+#
+# To add a feature group, add one block of 4 lines to the "FEATURE GROUPS" section below.
+
+include:
+  # Generic GitLab secret scanning (https://docs.gitlab.com/ee/user/application_security/secret_detection/)
+  - template: Security/Secret-Detection.gitlab-ci.yml
+
+workflow:
+  rules:
+    # No push pipeline when the branch has an open MR — the MR pipeline covers it
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    # TODO(template): to run each ENV on its own runner, set a RUNNER_TAG per ENV here and uncomment
+    # `tags: [$RUNNER_TAG]` in .test_base / publish-report, e.g.:
+    # - if: '$ENV == "PROD" && $CI_PIPELINE_SOURCE =~ /^(web|schedule|pipeline|trigger|merge_request_event)$/'
+    #   variables:
+    #     RUNNER_TAG: "my-prod-runner"
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|schedule|pipeline|trigger|merge_request_event|push)$/'
+
+# TODO(template): pin the runner for jobs that don't set their own tags, if your instance needs it.
+# default:
+#   tags:
+#     - my-runner-tag
+
+# Pipeline variables. Those with a `description` are prefilled in "Run pipeline" (CI/CD -> Pipelines).
+# Secrets (USER_EMAIL, USER_PASSWORD, API_TOKEN, GMAIL_*, SLACK_WEBHOOK_URL) are NOT declared here:
+# define them in Settings -> CI/CD -> Variables (masked). Declaring them here with an empty value
+# would let an empty field in the "Run pipeline" form override the stored secret.
+variables:
+  ENV:
+    value: "QA"
+    # TODO(template): keep in sync with the `Environments` enum in src/pom/constants.ts
+    options:
+      - "QA"
+      - "STG"
+      - "PROD"
+    description: "Environment to run the tests against (one key of the Environments enum in src/pom/constants.ts)."
+  EXCLUDE_TESTS:
+    value: ""
+    description: "Optional regex: tests whose title or tags match it are excluded, e.g. '@slow' or '@slow|@fmap:f01t002'. Empty = exclude nothing."
+  TEST_SCOPE:
+    value: ""
+    options:
+      - ""
+      - "smoke"
+      - "release"
+    description: "Empty: full feature-group suite. smoke: only the `smoke` job (@smoke tests). release: only the *-release jobs."
+  SKIP_AUTH:
+    # TODO(template): set to "false" once src/pom/authentication/loginPage.ts matches your app
+    value: "true"
+    options:
+      - "true"
+      - "false"
+    description: "true = the app has no login; the setup project saves an empty session. false = log in with USER_EMAIL / USER_PASSWORD."
+  PLAYWRIGHT_WORKERS:
+    value: "3"
+    description: "Number of parallel Playwright workers per job."
+  PLAYWRIGHT_RETRIES:
+    value: "1"
+    description: "Number of retries for a failed test."
+  SLOW_MO:
+    value: ""
+    description: "Milliseconds between browser actions. Empty = default from playwright.config.js (500 on PROD, 0 elsewhere)."
+  # Keep the image tag in sync with @playwright/test in package.json
+  PLAYWRIGHT_IMAGE: "mcr.microsoft.com/playwright:v1.63.0-jammy"
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+stages:
+  - security
+  - test-critical-high
+  - test-medium-low
+  - test-release
+  - test-visual
+  - report
+
+# ============================================
+# SECURITY
+# ============================================
+
+secret_detection:
+  stage: security
+  extends: .secret-analyzer
+  before_script:
+    - apk add jq
+  artifacts:
+    reports:
+      secret_detection: gl-secret-detection-report.json
+  script:
+    - /analyzer run
+    - if [ "$(eval "$GET_VULNERABILITY_COUNT")" -gt 0 ]; then
+        echo "Vulnerabilities found:";
+        cat gl-secret-detection-report.json | jq --raw-output '.vulnerabilities';
+        exit 1;
+      else
+        echo "No vulnerabilities found.";
+      fi
+  rules:
+    - if: '$SECRET_DETECTION_DISABLED == "true"'
+      when: never
+    # Every branch / MR except the default branch
+    - if: '$CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+      when: always
+    - when: never
+  variables:
+    GET_VULNERABILITY_COUNT: "cat gl-secret-detection-report.json | jq --raw-output '.vulnerabilities | length'"
+  allow_failure: false
+
+# ============================================
+# JOB TEMPLATES
+# ============================================
+
+# npm cache shared by every job that runs `npm ci` (npm ci wipes node_modules/, so cache ~/.npm instead)
+.npm_cache:
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - .npm/
+
+# Base template for every E2E test job.
+# Stage templates below set PRIORITY_LEVELS or GREP_TYPE_FILTER; each feature job sets FEATURE_GROUP.
+# The script builds the --grep pattern from those + EXCLUDE_TESTS, prints what is excluded, skips tests
+# that already passed in a previous attempt of the same job (re-run detection), then runs the tests.
+.test_base:
+  extends: .npm_cache
+  image: $PLAYWRIGHT_IMAGE
+  # tags:
+  #   - $RUNNER_TAG   # TODO(template): see workflow:rules
+  needs: []         # no gating: start immediately, don't wait for earlier stages
+  before_script:
+    - npm ci --prefer-offline --no-audit --no-fund
+    # Browsers are already installed in the Playwright image — no `npx playwright install` needed.
+  artifacts:
+    when: always
+    paths:
+      - playwright/
+      - playwright-report/
+      - blob-report/
+      - ci-stats/
+      - test-results/
+    reports:
+      junit: test-results/junit.xml
+    expire_in: 30 days
+  rules:
+    # Scoped runs (TEST_SCOPE=smoke|release) only run the `smoke` job or the *-release jobs
+    - if: '$TEST_SCOPE == "smoke" || $TEST_SCOPE == "release"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "trigger"'
+      when: always
+    - when: never
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+  allow_failure: true
+  script:
+    - |
+      echo "============================================"
+      echo "Configuration"
+      echo "============================================"
+      echo "FEATURE_GROUP:   $FEATURE_GROUP"
+      echo "SELECTION:       ${GREP_TYPE_FILTER:-@level:$PRIORITY_LEVELS}"
+      echo "ENV:             $ENV"
+      echo "TEST_SCOPE:      ${TEST_SCOPE:-(full)}"
+      echo "EXCLUDE_TESTS:   ${EXCLUDE_TESTS:-(none)}"
+      echo "SKIP_AUTH:       $SKIP_AUTH"
+      echo "USER_EMAIL:      ${USER_EMAIL:-(not set)}"
+
+      # .env.secret is gitignored: in CI every setting comes from the CI/CD variables (process.env).
+      if [ "$SKIP_AUTH" != "true" ] && { [ -z "$USER_EMAIL" ] || [ -z "$USER_PASSWORD" ]; }; then
+        echo ""
+        echo "ERROR: SKIP_AUTH=$SKIP_AUTH but USER_EMAIL and/or USER_PASSWORD are empty."
+        echo "       Define them as masked variables in Settings -> CI/CD -> Variables (or set SKIP_AUTH=true)."
+        exit 1
+      fi
+
+      echo ""
+      echo "============================================"
+      echo "Test Selection"
+      echo "============================================"
+
+      # Playwright matches --grep against "<file> <describe> <title> <tags>".
+      #  - smoke job:      every @smoke test, regardless of feature group / level
+      #  - release/visual: GREP_TYPE_FILTER (@release / @type:visual) within the feature group
+      #  - functional:     @level:PRIORITY_LEVELS within the feature group, visual tests excluded
+      if [ "${TEST_SCOPE:-}" = "smoke" ]; then
+        GREP_PATTERN="^(?=.*@smoke)"
+      elif [ -n "${GREP_TYPE_FILTER:-}" ]; then
+        GREP_PATTERN="^(?=.*@fg:${FEATURE_GROUP}\b)(?=.*${GREP_TYPE_FILTER})"
+      else
+        GREP_PATTERN="^(?=.*@fg:${FEATURE_GROUP}\b)(?=.*@level:${PRIORITY_LEVELS})(?!.*@type:visual)"
+      fi
+
+      # Optional manual exclusion (EXCLUDE_TESTS is a regex; wrapped so alternations stay inside the lookahead)
+      if [ -n "$EXCLUDE_TESTS" ]; then
+        echo ""
+        echo "ALERT: EXCLUDE_TESTS='${EXCLUDE_TESTS}' — tests matching it will be EXCLUDED"
+        echo ""
+        echo "Tests being SKIPPED (${EXCLUDE_TESTS}):"
+        npx playwright test --reporter=list --list \
+          --grep "${GREP_PATTERN}(?=.*(?:${EXCLUDE_TESTS}))" 2>&1 \
+          || echo "  (none found for this feature/priority combination)"
+        GREP_PATTERN="${GREP_PATTERN}(?!.*(?:${EXCLUDE_TESTS}))"
+      else
+        echo "No exclusions (EXCLUDE_TESTS is empty)."
+      fi
+      echo ""
+      echo "Grep pattern: $GREP_PATTERN"
+
+      echo ""
+      echo "============================================"
+      echo "Re-run Detection"
+      echo "============================================"
+
+      # When a job is retried in the same pipeline, skip the tests that already passed (or were skipped)
+      # in ANY previous attempt of this job: run 1 (3 pass) + run 2 (2 more pass) -> run 3 skips all 5.
+      RETRY_GREP_INVERT=""
+      : > /tmp/prev-passed-tests.txt
+
+      PREV_JOB_IDS=$(curl -s --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/pipelines/$CI_PIPELINE_ID/jobs?per_page=100&include_retried=true" \
+        | python3 -c "import sys,json,os;d=json.load(sys.stdin);n=os.environ.get('CI_JOB_NAME','');c=os.environ.get('CI_JOB_ID','');m=[j for j in d if j.get('name')==n and str(j.get('id'))!=c and j.get('status') not in ('created','pending','running','manual')];print('\n'.join(str(j['id']) for j in m))" \
+        2>/dev/null || true)
+
+      if [ -n "$PREV_JOB_IDS" ]; then
+        ATTEMPT_COUNT=$(echo "$PREV_JOB_IDS" | wc -l | tr -d ' ')
+        echo "Found $ATTEMPT_COUNT previous attempt(s) of this job — collecting passed tests from each..."
+
+        for PREV_JOB_ID in $PREV_JOB_IDS; do
+          HTTP_STATUS=$(curl -s -o "/tmp/prev-junit-${PREV_JOB_ID}.xml" -w "%{http_code}" \
+            --location --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+            "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/$PREV_JOB_ID/artifacts/test-results/junit.xml" || true)
+
+          if [ "$HTTP_STATUS" = "200" ] && [ -f "/tmp/prev-junit-${PREV_JOB_ID}.xml" ]; then
+            # Test cases with no <failure>/<error> child = passed or skipped
+            python3 -c "import xml.etree.ElementTree as ET;tree=ET.parse('/tmp/prev-junit-${PREV_JOB_ID}.xml');ok=[tc.get('name','') for tc in tree.getroot().iter('testcase') if tc.find('failure') is None and tc.find('error') is None];[print(t) for t in ok if t]" \
+              >> /tmp/prev-passed-tests.txt 2>/dev/null || true
+            echo "  Job $PREV_JOB_ID: passed/skipped tests collected."
+          else
+            echo "  Job $PREV_JOB_ID: could not retrieve artifacts (HTTP $HTTP_STATUS) — skipping."
+          fi
+        done
+
+        sort -u /tmp/prev-passed-tests.txt -o /tmp/prev-passed-tests.txt 2>/dev/null || true
+        PASSED_COUNT=$(wc -l < /tmp/prev-passed-tests.txt 2>/dev/null | tr -d ' ')
+        PASSED_COUNT=${PASSED_COUNT:-0}
+
+        if [ "$PASSED_COUNT" -gt 0 ]; then
+          RETRY_GREP_INVERT=$(python3 -c "import re;tests=[l.rstrip() for l in open('/tmp/prev-passed-tests.txt') if l.strip()];print('('+'|'.join(re.escape(t) for t in tests)+')')" \
+            2>/dev/null || true)
+          echo ""
+          echo "ALERT: This is a re-run within pipeline $CI_PIPELINE_ID."
+          echo "       The following $PASSED_COUNT test(s) already PASSED in $ATTEMPT_COUNT previous attempt(s) and will be EXCLUDED:"
+          echo ""
+          while IFS= read -r test_name; do
+            [ -n "$test_name" ] && echo "  - $test_name"
+          done < /tmp/prev-passed-tests.txt
+        else
+          echo "No passed tests found in previous attempts — running the full selection."
+        fi
+      else
+        echo "No previous attempt of this job — running the full selection."
+      fi
+
+      # Runs Playwright with the selection above; extra arguments are appended.
+      run_playwright() {
+        if [ -n "$RETRY_GREP_INVERT" ]; then
+          npx playwright test --grep "$GREP_PATTERN" --grep-invert "$RETRY_GREP_INVERT" "$@"
+        else
+          npx playwright test --grep "$GREP_PATTERN" "$@"
+        fi
+      }
+
+      echo ""
+      echo "============================================"
+      echo "Test Execution: $FEATURE_GROUP [${GREP_TYPE_FILTER:-@level:$PRIORITY_LEVELS}]"
+      echo "============================================"
+      echo "Tests that will run:"
+      TEST_LIST=$(run_playwright --reporter=list --list 2>&1) || true
+      echo "$TEST_LIST"
+      TEST_COUNT=$(echo "$TEST_LIST" | grep -c "\[chromium\]" || true)
+
+      # Every test already passed in previous attempts: run the full selection again instead of nothing
+      if [ "$TEST_COUNT" -eq 0 ] && [ -n "$RETRY_GREP_INVERT" ]; then
+        echo ""
+        echo "ALERT: Every selected test already passed in a previous attempt — running the full selection again."
+        echo ""
+        RETRY_GREP_INVERT=""
+        TEST_LIST=$(run_playwright --reporter=list --list 2>&1) || true
+        echo "$TEST_LIST"
+        TEST_COUNT=$(echo "$TEST_LIST" | grep -c "\[chromium\]" || true)
+      fi
+
+      # Per-job test count, summed by validate-test-coverage.
+      # ci-stats/ (not test-results/) because Playwright empties test-results/ before running.
+      mkdir -p ci-stats
+      echo "$TEST_COUNT" > "ci-stats/${CI_JOB_NAME}.txt"
+
+      if [ "$TEST_COUNT" -eq 0 ]; then
+        echo ""
+        echo "========================================================"
+        echo "WARNING: 0 TESTS WERE SELECTED TO RUN"
+        echo "========================================================"
+        echo "No tests matched — this job passes without running anything."
+        echo "  ENV:           $ENV"
+        echo "  FEATURE_GROUP: $FEATURE_GROUP"
+        echo "  SELECTION:     ${GREP_TYPE_FILTER:-@level:$PRIORITY_LEVELS}"
+        echo "  EXCLUDE_TESTS: ${EXCLUDE_TESTS:-(none)}"
+        echo "  Grep pattern:  $GREP_PATTERN"
+        echo "Possible reasons: no test tagged @fg:${FEATURE_GROUP} + ${GREP_TYPE_FILTER:-@level:${PRIORITY_LEVELS}} exists yet,"
+        echo "or every matching test was excluded."
+        echo "========================================================"
+        exit 0
+      fi
+
+      echo ""
+      echo "Starting test execution ($TEST_COUNT tests)..."
+      run_playwright --workers="$PLAYWRIGHT_WORKERS" --retries="$PLAYWRIGHT_RETRIES"
+  after_script:
+    - |
+      # Prefix blob reports with the job name so they don't overwrite each other in publish-report
+      if [ -d blob-report ]; then
+        for f in blob-report/*.zip; do
+          [ -f "$f" ] && mv "$f" "blob-report/${CI_JOB_NAME}-$(basename "$f")"
+        done
+      fi
+
+# Critical + High priority tests
+.test_critical_high:
+  extends: .test_base
+  stage: test-critical-high
+  variables:
+    PRIORITY_LEVELS: "(critical|high)"
+
+# Medium + Low priority tests
+.test_medium_low:
+  extends: .test_base
+  stage: test-medium-low
+  variables:
+    PRIORITY_LEVELS: "(medium|low)"
+
+# Release readiness tests (@release), not filtered by @level.
+#  - web pipelines: manual, failures are warnings
+#  - cross-project / trigger with TEST_SCOPE=release: run automatically and a failure FAILS the pipeline
+#  - schedule / MR / push: not created
+.test_release:
+  extends: .test_base
+  stage: test-release
+  variables:
+    GREP_TYPE_FILTER: "@release"
+  rules:
+    - if: '$TEST_SCOPE == "smoke"'
+      when: never
+    - if: '$TEST_SCOPE == "release" && ($CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "trigger")'
+      when: always
+      allow_failure: false
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+    - when: never
+
+# Visual regression tests (@type:visual) — compare screenshots against the baselines committed in
+# src/snapshots/. After an intentional UI change, update them locally with --update-snapshots.
+.test_visual:
+  extends: .test_base
+  stage: test-visual
+  variables:
+    GREP_TYPE_FILTER: "@type:visual"
+
+# ============================================
+# SMOKE (fast feedback, e.g. triggered by the app's deploy pipeline)
+# ============================================
+
+# Runs every @smoke test in one job. Only created when TEST_SCOPE=smoke, e.g. from an upstream pipeline:
+#   trigger: { project: <this project>, strategy: depend }  +  variables: { TEST_SCOPE: smoke, ENV: QA }
+smoke:
+  extends: .test_base
+  stage: test-critical-high
+  variables:
+    FEATURE_GROUP: "smoke"
+    PRIORITY_LEVELS: "(critical|high|medium|low)"
+  rules:
+    - if: '$TEST_SCOPE == "smoke" && $CI_PIPELINE_SOURCE =~ /^(web|schedule|pipeline|trigger)$/'
+      when: always
+    - when: never
+
+# ============================================
+# FEATURE GROUPS  <- the only place to edit when adding a feature group
+# ============================================
+# One block per `@fg:{feature}` tag. Each line creates one job: {feature}-ch, {feature}-ml,
+# {feature}-release, {feature}-visual. Delete the -release / -visual line of a feature that has no
+# @release / @type:visual tests if you don't want the (empty, 0-test) job.
+#
+# TODO(template): replace `example` with your own feature groups.
+
+example-ch:              { extends: .test_critical_high, variables: { FEATURE_GROUP: "example" } }
+example-ml:              { extends: .test_medium_low,    variables: { FEATURE_GROUP: "example" } }
+example-release:         { extends: .test_release,       variables: { FEATURE_GROUP: "example" } }
+example-visual:          { extends: .test_visual,        variables: { FEATURE_GROUP: "example" } }
+
+authentication-ch:       { extends: .test_critical_high, variables: { FEATURE_GROUP: "authentication" } }
+authentication-ml:       { extends: .test_medium_low,    variables: { FEATURE_GROUP: "authentication" } }
+authentication-release:  { extends: .test_release,       variables: { FEATURE_GROUP: "authentication" } }
+authentication-visual:   { extends: .test_visual,        variables: { FEATURE_GROUP: "authentication" } }
+
+# ============================================
+# REPORTING
+# ============================================
+# Report jobs have no `needs`, so they wait for every test job and download all their artifacts.
+
+# Fails the pipeline when the test jobs that ran selected 0 tests in total (green but nothing tested).
+validate-test-coverage:
+  stage: report
+  image: alpine:latest
+  script:
+    - |
+      echo "============================================"
+      echo "Pipeline Test Coverage Validation"
+      echo "============================================"
+
+      COUNT_DIR="ci-stats"
+      if [ ! -d "$COUNT_DIR" ] || [ -z "$(ls ${COUNT_DIR}/*.txt 2>/dev/null)" ]; then
+        echo "WARNING: No test count files found — no test jobs appear to have run."
+        exit 0
+      fi
+
+      TOTAL=0
+      echo "Tests selected per job:"
+      for f in ${COUNT_DIR}/*.txt; do
+        JOB=$(basename "$f" .txt)
+        COUNT=$(cat "$f" 2>/dev/null || echo 0)
+        echo "  $JOB: $COUNT"
+        TOTAL=$((TOTAL + COUNT))
+      done
+      echo ""
+      echo "Total tests across all jobs: $TOTAL"
+
+      if [ "$TOTAL" -eq 0 ]; then
+        echo ""
+        echo "========================================================"
+        echo "PIPELINE FAILURE: ZERO TESTS RAN ACROSS THE ENTIRE PIPELINE"
+        echo "========================================================"
+        echo "  ENV:           $ENV"
+        echo "  TEST_SCOPE:    ${TEST_SCOPE:-(full)}"
+        echo "  EXCLUDE_TESTS: ${EXCLUDE_TESTS:-(none)}"
+        echo "Check that tests exist for the selected feature groups / levels and that"
+        echo "EXCLUDE_TESTS does not exclude everything."
+        echo "========================================================"
+        exit 1
+      fi
+
+      JOBS_WITH_TESTS=$(grep -l "^[1-9]" ${COUNT_DIR}/*.txt 2>/dev/null | wc -l || echo 0)
+      echo "Validation passed: $TOTAL tests selected across $JOBS_WITH_TESTS job(s)."
+  allow_failure: false
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "trigger"'
+      when: always
+    - when: never
+
+# Merges the blob reports of every test job into ONE HTML report (artifact: playwright-report/).
+publish-report:
+  extends: .npm_cache
+  stage: report
+  image: $PLAYWRIGHT_IMAGE
+  # tags:
+  #   - $RUNNER_TAG   # TODO(template): see workflow:rules
+  allow_failure: false
+  before_script:
+    - npm ci --prefer-offline --no-audit --no-fund
+  script:
+    - |
+      echo "============================================"
+      echo "Merging Playwright Reports"
+      echo "============================================"
+
+      BLOB_COUNT=$(find blob-report -name '*.zip' 2>/dev/null | wc -l)
+      echo "Found $BLOB_COUNT blob report(s) to merge."
+      if [ "$BLOB_COUNT" -eq 0 ]; then
+        echo "ERROR: No blob reports found — no test job produced results."
+        exit 1
+      fi
+      ls -la blob-report/
+
+      npx playwright merge-reports --reporter html blob-report
+
+      echo ""
+      echo "Merged HTML report generated in playwright-report/ (ENV=$ENV)"
+      echo "Browse it from the job's artifacts: playwright-report/index.html"
+  artifacts:
+    when: always
+    paths:
+      - playwright-report/
+    expire_in: 30 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "trigger"'
+      when: always
+    - when: never
+
+# Nightly failure analysis posted to Slack (src/scripts/pipeline_analysis): compares the latest QA and
+# STG scheduled pipelines and lists what fails in both / only one. Reads the merged report of each
+# pipeline's `publish-report` job, authenticating with CI_JOB_TOKEN.
+# Runs only on a schedule with RUN_NIGHTLY_ANALYSIS=true (set it on the LAST nightly schedule) AND when
+# the SLACK_WEBHOOK_URL CI/CD variable is defined — otherwise the job is not created.
+analyze-nightly-failures:
+  stage: report
+  # Pinned by digest (supply-chain hardening) — bump tag + digest together
+  image: python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f
+  script:
+    - printf '%s\n' 'pip==26.2.2 --hash=sha256:fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70' | python -m pip install --no-deps --require-hashes -r /dev/stdin
+    - pip install --quiet -r src/scripts/pipeline_analysis/requirements.txt
+    - cd src/scripts && python -m pipeline_analysis.analyze_failures
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_NIGHTLY_ANALYSIS == "true" && $SLACK_WEBHOOK_URL'
+      when: always
+    - when: never
+  allow_failure: true

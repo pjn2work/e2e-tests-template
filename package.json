@@ -1,0 +1,43 @@
+{
+  "name": "e2e-tests-template",
+  "version": "0.1.0",
+  "description": "Playwright + TypeScript E2E test framework template (Page Object Model, fixtures, tags, CI, Claude skills)",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:unit": "playwright test --project=unit",
+    "test:release": "playwright test --grep @release",
+    "tests:validation": "ts-node src/scripts/analyze-tests.ts",
+    "tests:confluence:dryrun": "ts-node src/scripts/sync-fmap-confluence.ts --dry-run",
+    "tests:confluence": "ts-node src/scripts/sync-fmap-confluence.ts",
+    "codegen": "ts-node src/scripts/codegen.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "clean:auth": "rimraf playwright/.auth/*",
+    "visual:check": "ts-node src/scripts/check-visual-snapshots.ts"
+  },
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@playwright/test": "1.63.0",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^24.10.1",
+    "@typescript-eslint/eslint-plugin": "^8.47.0",
+    "@typescript-eslint/parser": "^8.47.0",
+    "dotenv": "^17.2.3",
+    "eslint": "^9.39.1",
+    "eslint-plugin-playwright": "^2.3.0",
+    "globals": "^16.5.0",
+    "rimraf": "^5.0.7",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@bhavinkumarvegad/playwright-email-utils": "^1.1.0",
+    "js-yaml": "^5.3.0",
+    "cheerio": "^1.1.2"
+  },
+  "overrides": {
+    "uuid": "11.1.1"
+  }
+}
